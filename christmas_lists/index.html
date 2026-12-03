@@ -37,10 +37,36 @@ button.danger{color:#8a383c;border-color:#8a383c}
 .gift{background:#fffdf9;border:1px solid #ded8cb;border-radius:12px;padding:14px;margin-top:9px;overflow-wrap:anywhere}
 .gift h3,.gift p{margin:0 0 5px}.gift h3{font-size:1.05rem}.meta{color:#526258}
 small{color:#526258}
+[hidden]{display:none!important}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+button:disabled{opacity:.6;cursor:wait}
+#sync-status{color:#526258}
+#login-error{color:#8a383c}
 </style>
 <main>
 <a href="../">← Homestead Hub</a>
 <header><h1>Christmas Lists</h1><p>Gift ideas and shopping by recipient</p></header>
+<section id="login-section" class="panel" aria-labelledby="login-title">
+<h2 id="login-title">Sign in to Christmas Lists</h2>
+<p>Use your existing Hub account to share your gifts and budget across devices.</p>
+<form id="login-form">
+<div class="fields">
+<label>Email <input id="login-email" type="email" required autocomplete="username"></label>
+<label>Password <input id="login-password" type="password" required autocomplete="current-password"></label>
+</div>
+<button id="login-button">Sign in</button>
+<p id="login-error" role="alert"></p>
+</form>
+</section>
+<div id="workspace" hidden>
+<div class="actions"><button id="refresh" class="secondary">Refresh list</button><button id="signout" class="secondary">Sign out</button></div>
+<p id="sync-status" role="status">Sign in to load your list.</p>
+<fieldset id="workspace-controls" disabled>
+<section id="import-section" class="panel" hidden aria-labelledby="import-title">
+<h2 id="import-title">Bring in gifts from this browser</h2>
+<p id="import-message"></p>
+<button id="import-local" type="button">Import browser gifts and budget</button>
+</section>
 <dl class="totals">
 <div><dt>Gifts</dt><dd id="gift-count">0</dd></div>
 <div><dt>Bought</dt><dd id="bought-count">0</dd></div>
@@ -78,7 +104,7 @@ small{color:#526258}
 <div class="actions"><button id="submit-gift">Add gift</button><button type="button" id="cancel-edit" class="secondary" hidden>Cancel edit</button></div>
 </form>
 <p id="feedback" role="alert"></p>
-<small>Lists are saved in this browser.</small>
+<small>Gifts and budget sync to your Hub account. Sign in with the same account on each device.</small>
 </section>
 <section aria-labelledby="list-title">
 <h2 id="list-title">Gift lists</h2>
@@ -88,7 +114,10 @@ small{color:#526258}
 </div>
 <div id="lists"></div>
 </section>
+</fieldset>
+</div>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.min.js" onerror="document.getElementById('login-error').textContent='Sign-in could not load. Check your connection and reload this page.'"></script>
 <script>
 const storageKey = 'homestead.christmas.gifts.v1'
 const budgetKey = 'homestead.christmas.budget.v1'
@@ -97,63 +126,240 @@ const form = byId('gift-form')
 const feedback = byId('feedback')
 const recipientFilter = byId('filter-recipient')
 const statusFilter = byId('filter-status')
-const money = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'})
-let gifts = []
-let editing = null
-let readable = true
-try {
-  const stored = JSON.parse(localStorage.getItem(storageKey) || '[]')
-  if (!Array.isArray(stored)) throw new Error('Invalid gift list')
-  gifts = stored
-} catch {
-  readable = false
-  feedback.textContent = 'Saved gifts could not be loaded. Check this browser’s storage settings before making changes.'
-  byId('submit-gift').disabled = true
-}
 const budgetForm = byId('budget-form')
 const budgetAmount = byId('budget-amount')
 const budgetFeedback = byId('budget-feedback')
+const syncStatus = byId('sync-status')
+const money = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'})
+const client = window.supabase.createClient('https://dugyrawoqiztodugzwmi.supabase.co', 'sb_publishable_zqIUIBpxG6XTfQc8Zv_D-g_3Gu2MVzo')
+let gifts = []
+let editing = null
+let editingRevision = null
+let pendingId = null
+let readable = false
 let budgetCents = null
-try {
-  const savedBudget = localStorage.getItem(budgetKey)
-  if (savedBudget !== null) {
-    const cents = JSON.parse(savedBudget)
-    if (!Number.isSafeInteger(cents) || cents < 0 || cents > 100000000) throw new Error('Invalid budget')
-    budgetCents = cents
-    budgetAmount.value = (cents / 100).toFixed(2)
-    byId('save-budget').textContent = 'Update budget'
-  }
-} catch {
-  budgetFeedback.textContent = 'Your saved budget could not be loaded.'
+let budgetRevision = null
+let budgetEditRevision = null
+let budgetDirty = false
+let userId = null
+let busy = false
+let refreshPromise = null
+let localSnapshot = null
+
+function updateControls() {
+  byId('workspace-controls').disabled = busy || !readable
+  byId('signout').disabled = busy
+  byId('refresh').disabled = busy
 }
+function clearWorkspace() {
+  gifts = []
+  budgetCents = null
+  budgetRevision = null
+  budgetDirty = false
+  readable = false
+  resetForm()
+  budgetAmount.value = ''
+  feedback.textContent = ''
+  budgetFeedback.textContent = ''
+  byId('import-section').hidden = true
+  render()
+  updateControls()
+}
+async function applySession(session) {
+  const nextUser = session?.user?.id ?? null
+  byId('login-section').hidden = Boolean(nextUser)
+  byId('workspace').hidden = !nextUser
+  if (nextUser === userId) return
+  userId = nextUser
+  clearWorkspace()
+  if (!userId) return
+  syncStatus.textContent = 'Loading your shared list…'
+  // A previous account's request must settle before loading this account.
+  if (refreshPromise) await refreshPromise
+  if (userId !== nextUser) return
+  await refresh()
+  inspectLocal()
+}
+async function readGiftRows(owner) {
+  const rows = []
+  for (let start = 0; ; start += 1000) {
+    const {data, error} = await client.from('christmas_gifts')
+      .select('id,recipient,gift,cents,status,url,notes,revision')
+      .eq('user_id', owner).eq('deleted', false).order('id')
+      .range(start, start + 999)
+    if (error) throw error
+    rows.push(...data)
+    if (data.length < 1000) return rows
+  }
+}
+async function refresh() {
+  if (!userId || refreshPromise) return refreshPromise
+  const owner = userId
+  refreshPromise = (async () => {
+    try {
+      const [rows, budgetResult] = await Promise.all([
+        readGiftRows(owner),
+        client.from('christmas_budget').select('cents,revision').eq('user_id', owner).maybeSingle()
+      ])
+      if (budgetResult.error) throw budgetResult.error
+      if (owner !== userId) return
+      gifts = rows
+      budgetCents = budgetResult.data?.cents ?? null
+      budgetRevision = budgetResult.data?.revision ?? null
+      if (!budgetDirty) {
+        budgetAmount.value = budgetCents === null ? '' : (budgetCents / 100).toFixed(2)
+        budgetEditRevision = budgetRevision
+      }
+      byId('save-budget').textContent = budgetCents === null ? 'Set budget' : 'Update budget'
+      readable = true
+      render()
+      syncStatus.textContent = 'Synced · updates automatically across devices'
+    } catch (error) {
+      if (owner === userId) syncStatus.textContent = 'Could not sync. Check your connection or sign in again. ' + error.message
+    }
+  })()
+  await refreshPromise
+  refreshPromise = null
+  updateControls()
+}
+async function mutate(action, target = feedback) {
+  if (busy || !userId || !readable) return
+  busy = true
+  updateControls()
+  target.textContent = ''
+  syncStatus.textContent = 'Saving…'
+  try {
+    if (refreshPromise) await refreshPromise
+    await action()
+    await refresh()
+  } catch (error) {
+    target.textContent = error.message || 'Could not save. Please try again.'
+    syncStatus.textContent = 'Changes could not be saved. Please try again.'
+  } finally {
+    busy = false
+    updateControls()
+  }
+}
+function requireResult(result) {
+  if (result.error) throw result.error
+  if (!result.data?.length) throw new Error('This item changed on another device. Refresh the list, then review and retry your change.')
+}
+async function updateGift(item, changes) {
+  const result = await client.from('christmas_gifts')
+    .update({...changes, revision:crypto.randomUUID()})
+    .eq('user_id', userId).eq('id', item.id).eq('revision', item.revision).eq('deleted', false).select('id')
+  requireResult(result)
+}
+function inspectLocal() {
+  localSnapshot = null
+  const section = byId('import-section')
+  section.hidden = true
+  try {
+    const rawGifts = localStorage.getItem(storageKey)
+    const rawBudget = localStorage.getItem(budgetKey)
+    if (!rawGifts && rawBudget === null) return
+    const rows = JSON.parse(rawGifts || '[]')
+    const cents = rawBudget === null ? null : JSON.parse(rawBudget)
+    if (!Array.isArray(rows) || (cents !== null && (!Number.isSafeInteger(cents) || cents < 0 || cents > 100000000))) {
+      throw new Error('Saved browser data could not be read.')
+    }
+    const valid = rows.every(item =>
+      typeof item.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.id) &&
+      typeof item.recipient === 'string' && item.recipient.trim().length > 0 && item.recipient.length <= 80 &&
+      typeof item.gift === 'string' && item.gift.trim().length > 0 && item.gift.length <= 160 &&
+      (item.cents === null || (Number.isSafeInteger(item.cents) && item.cents >= 0 && item.cents <= 100000000)) &&
+      ['Idea','To buy','Purchased','Wrapped'].includes(item.status) &&
+      typeof item.url === 'string' && item.url.length <= 2000 && (!item.url || /^https?:[/][/]/i.test(item.url)) &&
+      typeof item.notes === 'string' && item.notes.length <= 600)
+    if (!valid) throw new Error('Some saved browser gifts need review before import.')
+    const signature = JSON.stringify([rows, cents])
+    if ((!rows.length && cents === null) || localStorage.getItem('homestead.christmas.imported.' + userId) === signature) return
+    localSnapshot = {rows, cents, signature}
+    byId('import-message').textContent = rows.length + ' gifts were found in this browser' +
+      (cents === null ? '.' : ' with a budget of ' + money.format(cents / 100) + '.') +
+      ' Import adds missing gifts. Shared versions take priority for gifts already imported. Your browser budget is used if a shared budget has not been set.'
+    byId('import-local').disabled = false
+    section.hidden = false
+  } catch (error) {
+    section.hidden = false
+    byId('import-message').textContent = error.message + ' Existing browser data is still saved on this device.'
+    byId('import-local').disabled = true
+  }
+}
+byId('import-local').addEventListener('click', () => mutate(async () => {
+  const snapshot = localSnapshot
+  if (!snapshot) return
+  const rows = snapshot.rows.map(({id, recipient, gift, cents, status, url, notes}) =>
+    ({user_id:userId, id, recipient, gift, cents, status, url, notes}))
+  // Ignore existing IDs, including deleted gifts, so retries and older devices cannot overwrite newer changes.
+  for (let index = 0; index < rows.length; index += 200) {
+    const {error} = await client.from('christmas_gifts').upsert(rows.slice(index,index+200),
+      {onConflict:'user_id,id', ignoreDuplicates:true})
+    if (error) throw error
+  }
+  if (snapshot.cents !== null) {
+    const {error} = await client.from('christmas_budget').upsert({user_id:userId, cents:snapshot.cents},
+      {onConflict:'user_id', ignoreDuplicates:true})
+    if (error) throw error
+  }
+  try {
+    localStorage.setItem('homestead.christmas.imported.' + userId, snapshot.signature)
+  } catch {
+    // The import is safely repeatable if browser storage is unavailable.
+  }
+  byId('import-section').hidden = true
+  feedback.textContent = 'Browser gifts imported. Review your shared list and budget below.'
+}))
+budgetAmount.addEventListener('input', () => {
+  if (!budgetDirty) budgetEditRevision = budgetRevision
+  budgetDirty = true
+})
 budgetForm.addEventListener('submit', event => {
   event.preventDefault()
   if (!budgetForm.reportValidity()) return
   const cents = Math.round(Number(budgetAmount.value) * 100)
-  try {
-    localStorage.setItem(budgetKey, JSON.stringify(cents))
-  } catch {
-    budgetFeedback.textContent = 'The budget could not be saved. Check your browser’s storage settings and try again.'
-    return
-  }
-  budgetCents = cents
-  budgetAmount.value = (cents / 100).toFixed(2)
-  byId('save-budget').textContent = 'Update budget'
-  budgetFeedback.textContent = 'Budget saved.'
-  render()
+  const revision = budgetEditRevision
+  mutate(async () => {
+    const result = revision === null
+      ? await client.from('christmas_budget').insert({user_id:userId, cents}).select('user_id')
+      : await client.from('christmas_budget').update({cents, revision:crypto.randomUUID()})
+        .eq('user_id',userId).eq('revision',revision).select('user_id')
+    requireResult(result)
+    budgetDirty = false
+    budgetFeedback.textContent = 'Budget saved and synced.'
+  }, budgetFeedback)
 })
-function save(next) {
-  if (!readable) return false
+byId('login-form').addEventListener('submit', async event => {
+  event.preventDefault()
+  const button = byId('login-button')
+  button.disabled = true
+  byId('login-error').textContent = ''
   try {
-    localStorage.setItem(storageKey, JSON.stringify(next))
-  } catch {
-    feedback.textContent = 'Changes could not be saved. Check this browser’s storage settings and try again.'
-    return false
+    const {error} = await client.auth.signInWithPassword({
+      email:byId('login-email').value.trim(), password:byId('login-password').value
+    })
+    if (error) throw error
+  } catch (error) {
+    byId('login-error').textContent = error.message
+  } finally {
+    button.disabled = false
+    byId('login-password').value = ''
   }
-  gifts = next
-  feedback.textContent = ''
-  return true
-}
+})
+byId('signout').addEventListener('click', async () => {
+  const {error} = await client.auth.signOut()
+  if (error) feedback.textContent = error.message
+})
+byId('refresh').addEventListener('click', async () => {
+  if (busy) return
+  await refresh()
+  // An explicit refresh lets the user rebase a pending budget edit on the current amount.
+  budgetDirty = false
+  budgetEditRevision = budgetRevision
+  budgetAmount.value = budgetCents === null ? '' : (budgetCents / 100).toFixed(2)
+  budgetFeedback.textContent = ''
+  inspectLocal()
+})
 function node(tag, text, className) {
   const el = document.createElement(tag)
   el.textContent = text
@@ -209,6 +415,10 @@ function render() {
     (!statusFilter.value || item.status === statusFilter.value))
   const lists = byId('lists')
   lists.replaceChildren()
+  if (!readable) {
+    lists.append(node('p', 'Sign in and connect to load your shared gifts.'))
+    return
+  }
   if (!visible.length) {
     lists.append(node('p', gifts.length ? 'No gifts match these filters.' : 'Add your first gift idea to get started.'))
     return
@@ -231,18 +441,16 @@ function render() {
       }
       const actions = node('div', '', 'actions')
       actions.append(button('Edit', () => edit(item)))
-      if (!bought(item)) actions.append(button('Mark purchased', () => {
-        if (save(gifts.map(row => row.id === item.id ? {...row, status:'Purchased'} : row))) {
-          if (editing === item.id) form.elements.status.value = 'Purchased'
-          render()
-        }
-      }))
+      if (!bought(item)) actions.append(button('Mark purchased', () => mutate(async () => {
+        await updateGift(item, {status:'Purchased'})
+        if (editing === item.id) resetForm()
+      })))
       actions.append(button('Delete', () => {
         if (!confirm('Delete this gift?')) return
-        if (save(gifts.filter(row => row.id !== item.id))) {
+        mutate(async () => {
+          await updateGift(item, {deleted:true})
           if (editing === item.id) resetForm()
-          render()
-        }
+        })
       }, 'secondary danger'))
       card.append(actions)
       group.append(card)
@@ -252,6 +460,7 @@ function render() {
 }
 function edit(item) {
   editing = item.id
+  editingRevision = item.revision
   for (const field of ['recipient','gift','status','url','notes']) form.elements[field].value = item[field]
   form.elements.price.value = item.cents === null ? '' : (item.cents / 100).toFixed(2)
   byId('form-title').textContent = 'Edit gift'
@@ -261,6 +470,8 @@ function edit(item) {
 }
 function resetForm() {
   editing = null
+  editingRevision = null
+  pendingId = null
   form.reset()
   byId('form-title').textContent = 'Add a gift'
   byId('submit-gift').textContent = 'Add gift'
@@ -268,6 +479,7 @@ function resetForm() {
 }
 form.addEventListener('submit', event => {
   event.preventDefault()
+  if (!form.reportValidity()) return
   const fields = new FormData(form)
   const recipient = fields.get('recipient').trim()
   const gift = fields.get('gift').trim()
@@ -277,23 +489,49 @@ form.addEventListener('submit', event => {
     return
   }
   const price = fields.get('price')
+  if (!editing && !pendingId) pendingId = crypto.randomUUID()
   const item = {
-    id: editing ?? crypto.randomUUID(),
-    recipient: gifts.find(row => row.recipient.toLowerCase() === recipient.toLowerCase())?.recipient ?? recipient,
-    gift, url, cents: price === '' ? null : Math.round(Number(price) * 100),
-    status: fields.get('status'), notes: fields.get('notes').trim()
+    id:editing ?? pendingId,
+    recipient:gifts.find(row => row.recipient.toLowerCase() === recipient.toLowerCase())?.recipient ?? recipient,
+    gift, url, cents:price === '' ? null : Math.round(Number(price) * 100),
+    status:fields.get('status'), notes:fields.get('notes').trim()
   }
-  const next = editing ? gifts.map(row => row.id === editing ? item : row) : [...gifts, item]
-  if (save(next)) {
+  const revision = editingRevision
+  mutate(async () => {
+    if (revision) {
+      const {id, ...changes} = item
+      await updateGift({id,revision}, changes)
+    } else {
+      // A retry after a lost response must reuse the same ID.
+      const {error} = await client.from('christmas_gifts').upsert({...item,user_id:userId},
+        {onConflict:'user_id,id',ignoreDuplicates:true})
+      if (error) throw error
+    }
     resetForm()
     recipientFilter.value = ''
     statusFilter.value = ''
-    render()
-  }
+  })
 })
 byId('cancel-edit').addEventListener('click', resetForm)
 recipientFilter.addEventListener('change', render)
 statusFilter.addEventListener('change', render)
+client.auth.onAuthStateChange((event, session) => {
+  // Defer database calls until the auth callback has released its lock.
+  setTimeout(() => applySession(session), 0)
+})
+client.auth.getSession().then(({data,error}) => {
+  if (error) byId('login-error').textContent = error.message
+  return applySession(data?.session)
+}).catch(error => { byId('login-error').textContent = error.message })
+function autoRefresh() {
+  if (!document.hidden && !busy) refresh()
+}
+setInterval(autoRefresh, 15000)
+window.addEventListener('focus', autoRefresh)
+window.addEventListener('pageshow', autoRefresh)
+window.addEventListener('online', autoRefresh)
+document.addEventListener('visibilitychange', autoRefresh)
+updateControls()
 render()
 </script>
 </html>
