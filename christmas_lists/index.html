@@ -35,6 +35,8 @@ button.danger{color:#8a383c;border-color:#8a383c}
 .budget-totals .over{color:#8a383c}
 .group{margin:22px 0}
 .gift{background:#fffdf9;border:1px solid #ded8cb;border-radius:12px;padding:14px;margin-top:9px;overflow-wrap:anywhere}
+.delivery-check{display:flex;align-items:center;gap:10px;min-height:44px;margin-top:10px;width:fit-content}
+.delivery-check input{width:20px;height:20px;min-height:20px;margin:0;accent-color:#315842}
 .gift h3,.gift p{margin:0 0 5px}.gift h3{font-size:1.05rem}.meta{color:#526258}
 small{color:#526258}
 [hidden]{display:none!important}
@@ -184,7 +186,7 @@ async function readGiftRows(owner) {
   const rows = []
   for (let start = 0; ; start += 1000) {
     const {data, error} = await client.from('christmas_gifts')
-      .select('id,recipient,gift,cents,status,url,notes,revision')
+      .select('id,recipient,gift,cents,status,url,notes,revision,delivered')
       .eq('user_id', owner).eq('deleted', false).order('id')
       .range(start, start + 999)
     if (error) throw error
@@ -439,6 +441,22 @@ function render() {
         link.rel = 'noopener noreferrer'
         card.append(link)
       }
+      const deliveryLabel = node('label', '', 'delivery-check')
+      const delivered = document.createElement('input')
+      delivered.type = 'checkbox'
+      delivered.checked = Boolean(item.delivered)
+      delivered.setAttribute('aria-label', 'Package delivered for ' + item.gift + ' for ' + item.recipient)
+      delivered.addEventListener('change', async () => {
+        const checked = delivered.checked
+        let saved = false
+        await mutate(async () => {
+          await updateGift(item, {delivered:checked})
+          saved = true
+        })
+        if (!saved) delivered.checked = Boolean(item.delivered)
+      })
+      deliveryLabel.append(delivered, node('span', 'Package delivered'))
+      card.append(deliveryLabel)
       const actions = node('div', '', 'actions')
       actions.append(button('Edit', () => edit(item)))
       if (!bought(item)) actions.append(button('Mark purchased', () => mutate(async () => {
